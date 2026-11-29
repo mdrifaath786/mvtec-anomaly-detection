@@ -10,19 +10,27 @@ Detecting and localising manufacturing defects **using only images of good produ
 
 ## Results (MVTec AD, 15 categories, mean)
 
-| Method | Image AUROC | Pixel AUROC | AU-PRO | Best F1 | ms / image |
+| Method | Image AUROC | Pixel AUROC | AU-PRO | Best F1 | ms / image* |
 |---|---|---|---|---|---|
-| Conv. autoencoder (baseline) | _fill in_ | | | | |
-| PatchCore, WRN-50, 10% coreset | _fill in_ | | | | |
-| PatchCore, 1% coreset | _fill in_ | | | | |
+| Conv. autoencoder (baseline) | 81.0% | 87.1% | 71.3% | 0.890 | 4.6 |
+| **PatchCore, WRN-50, 10% coreset** | **98.8%** | **97.9%** | **90.3%** | **0.982** | 18.1 |
+| PatchCore, 1% coreset | 98.8% | 97.7% | 89.4% | 0.981 | 10.7 |
 
-**Few-shot study (PatchCore, image AUROC vs number of good training images)**
+\*Inference on an RTX 5050 Laptop GPU, batch size 8, 224×224 input.
 
-| 1 | 5 | 10 | 50 | full |
+**Few-shot study (PatchCore, mean image AUROC vs number of good training images)**
+
+| 1 | 5 | 10 | 50 | full (60–391) |
 |---|---|---|---|---|
-| | | | | |
+| 83.8% | 89.2% | 90.3% | 96.8% | 98.8% |
 
-_Fill these in from `results/*/results.csv`. Add 2–3 sentences of failure analysis from `per_defect.json` and the `missed_*` / `false_alarm_*` images, e.g. which defect types are hardest and why._
+**Key findings**
+- PatchCore beats the reconstruction baseline by **+17.8 points** image AUROC. The autoencoder is near chance on `cable` (51.7%) and `screw` (59.7%) because it reconstructs defects too well, though it does well on the regular `grid` texture.
+- Shrinking the memory bank from 10% to 1% makes inference **~41% faster** with no loss in image AUROC and only −0.9 AU-PRO.
+- With a **single** good image, PatchCore (83.8%) already outperforms the fully trained autoencoder (81.0%); 50 images get within 2 points of the full result.
+- Hardest categories: `pill` (94.5%), `screw` (95.9%), `capsule` (97.5%): small objects with subtle defects, and screws appear in random orientations, so the memory bank needs many examples (screw drops to 77% with 50 images). Textures (leather, carpet, tile, wood) stay at ≥98% even with 10 images.
+
+_Caveats: "best F1" uses the threshold that maximises F1 on the test set, so it is an optimistic operating point. Few-shot runs use the first N images, single seed._
 
 ## How it works
 
