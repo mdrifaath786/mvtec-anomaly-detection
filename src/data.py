@@ -24,12 +24,24 @@ CATEGORIES = [
 ]
 TEXTURES = {"carpet", "grid", "leather", "tile", "wood"}
 
+# MVTec AD 2 (2025): harder, high-resolution, non-square images, very small defects.
+AD2_CATEGORIES = ["can", "fabric", "fruit_jelly", "rice", "sheet_metal", "vial", "wallplugs", "walnuts"]
+
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
+def _geometry(resize, crop, interpolation=T.InterpolationMode.BILINEAR):
+    """crop > 0: resize short side then centre-crop (MVTec AD default).
+    crop == 0: resize straight to a resize x resize square, keeping the whole image
+    (needed for MVTec AD 2, where a centre crop would cut off defects near the edges)."""
+    if crop:
+        return [T.Resize(resize, interpolation=interpolation), T.CenterCrop(crop)]
+    return [T.Resize((resize, resize), interpolation=interpolation)]
+
+
 def image_transform(resize=256, crop=224, normalize=True):
-    steps = [T.Resize(resize), T.CenterCrop(crop), T.ToTensor()]
+    steps = _geometry(resize, crop) + [T.ToTensor()]
     if normalize:
         steps.append(T.Normalize(IMAGENET_MEAN, IMAGENET_STD))
     return T.Compose(steps)
@@ -50,11 +62,7 @@ class MVTecDataset(Dataset):
             raise FileNotFoundError(f"Not found: {split_dir} (check --data_root)")
 
         self.img_tf = image_transform(resize, crop, normalize)
-        self.mask_tf = T.Compose([
-            T.Resize(resize, interpolation=T.InterpolationMode.NEAREST),
-            T.CenterCrop(crop),
-            T.ToTensor(),
-        ])
+        self.mask_tf = T.Compose(_geometry(resize, crop, T.InterpolationMode.NEAREST) + [T.ToTensor()])
 
         # each sample: (image_path, label, mask_path_or_None, defect_type)
         self.samples = []
@@ -64,8 +72,10 @@ class MVTecDataset(Dataset):
                 if defect == "good":
                     self.samples.append((img_path, 0, None, defect))
                 else:
-                    mask_path = self.cat_dir / "ground_truth" / defect / f"{img_path.stem}_mask.png"
-                    self.samples.append((img_path, 1, mask_path, defect))
+                    self.samples.append((img_path, 1, self.mask_path(img_path, defect), defect))
+
+    def mask_path(self, img_path, defect):
+        return self.cat_dir / "ground_truth" / defect / f"{img_path.stem}_mask.png"
 
     def __len__(self):
         return len(self.samples)
@@ -79,3 +89,34 @@ class MVTecDataset(Dataset):
             mask = (self.mask_tf(Image.open(mask_path).convert("L")) > 0.5).float()
         return {"image": image, "label": label, "mask": mask,
                 "defect": defect, "path": str(img_path)}
+
+
+class MVTecAD2Dataset(MVTecDataset):
+    """MVTec AD 2 loader. Local evaluation uses 'test_public' (the only test split with
+    ground truth; test_private / test_private_mixed are scored on MVTec's server).
+
+    Expected layout (official download):
+        <root>/<category>/train/good/*.png
+        <root>/<category>/test_public/good/*.png
+        <root>/<category>/test_public/bad/*.png
+        <root>/<category>/test_public/ground_truth/bad/*_mask.png
+    """
+
+    SPLITS = {"train": "train", "test": "test_public"}
+
+    def __init__(self, root, category, split="train", resize=384, crop=0, normalize=True):
+        super().__init__(root, category, self.SPLITS.get(split, split), resize, crop, normalize)
+        # 'ground_truth' sits inside test_public and is not an image class
+        self.samples = [s for s in self.samples if s[3] != "ground_truth"]
+        missing = [s[0].name for s in self.samples if s[2] is not None and not s[2].exists()]
+        if missing:
+            raise FileNotFoundError(f"{len(missing)} masks not found for {category}, e.g. {missing[:3]}. "
+                                    "Check the folder layout described in MVTecAD2Dataset.")
+
+    def mask_path(self, img_path, defect):
+        gt = img_path.parent.parent / "ground_truth" / defect
+        for name in (f"{img_path.stem}_mask.png", f"{img_path.stem}.png"):
+            if (gt / name).exists():
+                return gt / name
+        hits = sorted(gt.glob(f"{img_path.stem}*")) if gt.exists() else []
+        return hits[0] if hits else gt / f"{img_path.stem}_mask.png"

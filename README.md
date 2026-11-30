@@ -2,8 +2,9 @@
 
 Detecting and localising manufacturing defects **using only images of good products**, the usual situation on a real production line, where defects are rare and you can't know in advance what they'll look like.
 
-> **Status:** Phase 1 of 4: PatchCore (implemented from scratch) vs an autoencoder baseline on MVTec AD.
-> Next: EfficientAD / DINOv2 / zero-shot CLIP on MVTec AD 2 → semiconductor wafer maps (WM-811K) → deployment.
+> **Status:** Phase 1 done (PatchCore from scratch vs autoencoder on MVTec AD).
+> Phase 2 in progress: foundation-model backbones (DINOv2), recent methods (EfficientAD, Dinomaly, zero-shot WinCLIP) and the harder MVTec AD 2 benchmark.
+> Next: semiconductor wafer maps (WM-811K) → deployment.
 
 <!-- After running, replace this with your best image from results/patchcore/examples/ -->
 <!-- ![example](docs/example.png) -->
@@ -32,6 +33,22 @@ Detecting and localising manufacturing defects **using only images of good produ
 
 _Caveats: "best F1" uses the threshold that maximises F1 on the test set, so it is an optimistic operating point. Few-shot runs use the first N images, single seed._
 
+## Phase 2: newer methods and a harder benchmark (in progress)
+
+**Question:** do foundation models and post-2023 methods beat a well-implemented PatchCore, and does anything still work on the much harder MVTec AD 2?
+
+| Family | Method | Implementation |
+|---|---|---|
+| Memory bank + CNN | PatchCore, WideResNet-50 | own (Phase 1) |
+| Memory bank + foundation model | PatchCore, **DINOv2** ViT-S/14, cosine distance | own (`--backbone dinov2_vits14`) |
+| Knowledge distillation, built for speed | **EfficientAD** | Anomalib, scored with own metrics |
+| Foundation-model reconstruction (SOTA 2025) | **Dinomaly** | Anomalib, scored with own metrics |
+| Zero-shot vision-language | **WinCLIP** (no training images) | Anomalib, scored with own metrics |
+
+Datasets: MVTec AD (15 categories) and **MVTec AD 2** (2025; 8 harder categories with small defects and lighting changes). On MVTec AD 2 only the `test_public` split has ground truth, so results are local estimates, not official leaderboard scores.
+
+_Results table: generate with `python compare.py --per_category` once runs finish._
+
 ## How it works
 
 **PatchCore** ([Roth et al., CVPR 2022](https://arxiv.org/abs/2106.08265)), see `src/patchcore.py`:
@@ -48,12 +65,14 @@ _Caveats: "best F1" uses the threshold that maximises F1 on the test set, so it 
 ## Project structure
 
 ```
-run.py              train + evaluate, writes results/<method>/results.csv
+run.py              train + evaluate (own methods), writes results/<tag>/results.csv
+run_anomalib.py     EfficientAD / Dinomaly / WinCLIP via Anomalib, scored with src/metrics.py
+compare.py          one comparison table from every results.csv
 app.py              Gradio demo (upload image -> verdict + heatmap)
 colab_phase1.ipynb  run everything on a free Colab GPU
 src/
-  data.py           MVTec AD loader
-  patchcore.py      PatchCore from scratch
+  data.py           MVTec AD + MVTec AD 2 loaders
+  patchcore.py      PatchCore from scratch (CNN or DINOv2 backbone)
   autoencoder.py    reconstruction baseline
   metrics.py        AUROC, AU-PRO, F1
   visualize.py      detection / miss / false-alarm panels
@@ -75,6 +94,27 @@ python run.py --method autoencoder --data_root data/mvtec_ad
 python app.py --models results/patchcore/models
 ```
 PatchCore runs on CPU too, but coreset selection is slow there. Use `--coreset_ratio 0.01` to speed it up.
+
+**Phase 2, own pipeline** (same environment as Phase 1):
+```bash
+# PatchCore with a DINOv2 backbone (input must be a multiple of 14)
+python run.py --backbone dinov2_vits14 --distance cosine --resize 512 --crop 448 --tag patchcore_dinov2s --data_root data/mvtec_ad
+# MVTec AD 2 (whole image resized to 448x448, public test split)
+python run.py --dataset mvtec_ad2 --data_root data/mvtec_ad2 --coreset_ratio 0.01 --tag patchcore_ad2
+python compare.py --per_category
+```
+
+**Phase 2, Anomalib models** (separate Python 3.12 environment, because Anomalib doesn't support 3.13 yet):
+```bash
+py -3.12 -m venv .venv-anomalib
+.venv-anomalib\Scripts\Activate.ps1
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements-anomalib.txt
+python run_anomalib.py --model winclip      --data_root data/mvtec_ad        # zero-shot
+python run_anomalib.py --model efficient_ad --data_root data/mvtec_ad        # 10k steps/category
+python run_anomalib.py --model dinomaly     --data_root data/mvtec_ad        # 5k steps/category
+```
+Training budgets are shorter than in the papers (EfficientAD: 70k steps) to fit a laptop GPU; this is reported alongside the results.
 
 **Useful flags:** `--categories screw pill`, `--coreset_ratio 0.01`, `--n_train 10` (few-shot), `--backbone resnet18`, `--no_pro`, `--num_vis 0`.
 

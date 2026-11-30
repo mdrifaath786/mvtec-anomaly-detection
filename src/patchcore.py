@@ -24,6 +24,32 @@ from torchvision.transforms.functional import gaussian_blur
 from tqdm import tqdm
 
 
+class DinoV2Extractor(nn.Module):
+    """Self-supervised ViT foundation model (Oquab et al., 2023) as the feature backbone.
+
+    Returns patch-token maps from intermediate transformer blocks. Input height/width
+    must be multiples of the patch size (14), e.g. 224 -> 16x16 grid, 448 -> 32x32.
+    """
+
+    def __init__(self, backbone="dinov2_vits14", blocks=None):
+        super().__init__()
+        self.model = torch.hub.load("facebookresearch/dinov2", backbone)
+        depth = len(self.model.blocks)
+        # two mid/late blocks, analogous to layer2+layer3 of a CNN
+        self.blocks = list(blocks) if blocks else [depth // 2 - 1, depth - 1]
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def forward(self, x):
+        ps = self.model.patch_size
+        if x.shape[-1] % ps or x.shape[-2] % ps:
+            raise ValueError(f"DINOv2 input size must be a multiple of {ps}; got {tuple(x.shape[-2:])}. "
+                             "Use e.g. --resize 256 --crop 224, or --resize 512 --crop 448.")
+        return list(self.model.get_intermediate_layers(x, n=self.blocks, reshape=True))
+
+
 class FeatureExtractor(nn.Module):
     def __init__(self, backbone="wide_resnet50_2", layers=("layer2", "layer3")):
         super().__init__()
@@ -58,7 +84,7 @@ def greedy_coreset(features, ratio, proj_dim=128, device="cpu", seed=0, verbose=
     proj = torch.randn(features.shape[1], proj_dim, generator=g) / math.sqrt(proj_dim)
     proj = proj.to(device)
 
-    reduced = torch.cat([(chunk.to(device) @ proj) for chunk in features.split(16384)])
+    reduced = torch.cat([(chunk.to(device).float() @ proj) for chunk in features.split(16384)])
 
     start = int(torch.randint(n_total, (1,), generator=g))
     selected = [start]
@@ -79,11 +105,15 @@ def greedy_coreset(features, ratio, proj_dim=128, device="cpu", seed=0, verbose=
 class PatchCore:
     def __init__(self, backbone="wide_resnet50_2", layers=("layer2", "layer3"),
                  coreset_ratio=0.1, embed_dim=1024, patch_size=3,
-                 blur_sigma=4.0, device=None):
+                 blur_sigma=4.0, distance="l2", device=None):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.config = dict(backbone=backbone, layers=list(layers), coreset_ratio=coreset_ratio,
-                           embed_dim=embed_dim, patch_size=patch_size, blur_sigma=blur_sigma)
-        self.extractor = FeatureExtractor(backbone, layers).to(self.device)
+                           embed_dim=embed_dim, patch_size=patch_size, blur_sigma=blur_sigma,
+                           distance=distance)
+        if backbone.startswith("dinov2"):
+            self.extractor = DinoV2Extractor(backbone).to(self.device)
+        else:
+            self.extractor = FeatureExtractor(backbone, layers).to(self.device)
         self.memory_bank = None  # (M, embed_dim)
         self.threshold = None    # image-score decision threshold, set after evaluation
 
@@ -106,6 +136,9 @@ class PatchCore:
         D = self.config["embed_dim"]
         if D and D < C:
             emb = F.adaptive_avg_pool1d(emb.reshape(-1, 1, C), D).reshape(B, h * w, D)
+        if self.config.get("distance") == "cosine":
+            # unit-normalised embeddings: L2 distance then ranks exactly like cosine distance
+            emb = F.normalize(emb, dim=-1)
         return emb, (h, w)
 
     # --------------------------------------------------------------- training
@@ -114,16 +147,20 @@ class PatchCore:
         bank = []
         for batch in tqdm(loader, desc="extracting train features", leave=False):
             emb, _ = self.embed(batch["image"])
-            bank.append(emb.reshape(-1, emb.shape[-1]).cpu())
+            bank.append(emb.reshape(-1, emb.shape[-1]).half().cpu())  # fp16 halves RAM use
         bank = torch.cat(bank)
 
         idx = greedy_coreset(bank, self.config["coreset_ratio"], device=self.device)
-        self.memory_bank = bank[idx].to(self.device)
+        self.memory_bank = bank[idx].float().to(self.device)
         return {"patches_total": len(bank), "patches_kept": len(idx)}
 
     # -------------------------------------------------------------- inference
     @torch.no_grad()
-    def nearest_distance(self, queries, chunk=4096):
+    def nearest_distance(self, queries, max_elems=50_000_000):
+        # Size query chunks so the (chunk x bank) distance matrix stays ~200 MB. A fixed
+        # 4096-row chunk against a large bank overflowed 8 GB GPUs, and Windows then
+        # silently spilled into system RAM, making inference ~10x slower.
+        chunk = max(256, int(max_elems // max(1, len(self.memory_bank))))
         out = []
         for q in queries.split(chunk):
             d = torch.cdist(q, self.memory_bank)
