@@ -89,6 +89,31 @@ def collect(predictions):
     return np.array(labels), np.concatenate(scores), np.concatenate(masks), np.concatenate(maps)
 
 
+def free_memory():
+    """Release the previous category's model/engine before the next one is built.
+    Lightning objects reference each other in cycles, so they are only freed by the
+    garbage collector; without this, RAM crept up until OpenBLAS failed to allocate."""
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def load_previous(out_dir):
+    """Rows already in results.csv (for --resume)."""
+    f = out_dir / "results.csv"
+    if not f.exists():
+        return []
+    rows = []
+    with open(f, newline="") as fh:
+        for r in csv.DictReader(fh):
+            if r["category"] == "MEAN":
+                continue
+            rows.append({k: (v if k == "category" else float(v) if v not in ("", "nan") else float("nan"))
+                         for k, v in r.items()})
+    return rows
+
+
 def run_category(args, category, out_dir):
     from anomalib.engine import Engine
 
@@ -99,20 +124,26 @@ def run_category(args, category, out_dir):
     steps = args.max_steps if args.max_steps is not None else DEFAULT_STEPS[args.model]
     engine = Engine(accelerator="gpu" if torch.cuda.is_available() else "cpu", devices=1,
                     max_steps=max(steps, 1), default_root_dir=str(out_dir / "anomalib_runs" / category),
-                    logger=False)
+                    logger=False,
+                    # Skip the per-epoch validation pass during training: it is not used for model
+                    # selection here and nearly doubled EfficientAD's training time. Score
+                    # calibration still runs once inside engine.predict().
+                    check_val_every_n_epoch=args.val_every)
 
     t0 = time.perf_counter()
     if args.model != "winclip":                         # zero-shot needs no training
         engine.fit(model=model, datamodule=datamodule)
     fit_s = time.perf_counter() - t0
 
+    # Pass the datamodule (not just a dataloader): anomalib first runs a validation pass
+    # to calibrate score normalisation, and its predict loader defaults to the test set.
     datamodule.setup()
-    test_dl = datamodule.test_dataloader()
     t0 = time.perf_counter()
-    preds = engine.predict(model=model, dataloaders=test_dl)
+    preds = engine.predict(model=model, datamodule=datamodule)
     infer_s = time.perf_counter() - t0
 
     labels, scores, masks, maps = collect(preds)
+    del preds
     res = evaluate(labels, scores, masks, maps, with_pro=not args.no_pro)
     train_data = getattr(datamodule, "train_data", None)
     n_train = 0 if args.model == "winclip" else (len(train_data) if train_data is not None else -1)
@@ -147,7 +178,12 @@ def main():
     ap.add_argument("--max_steps", type=int, default=None, help="training steps per category")
     ap.add_argument("--train_batch_size", type=int, default=None)
     ap.add_argument("--eval_batch_size", type=int, default=8)
-    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--val_every", type=int, default=100000,
+                    help="validate every N epochs during training (default: effectively never)")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="data-loading worker processes (each is a full Python process on Windows)")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep categories already in <out>/<tag>/results.csv and run only the rest")
     ap.add_argument("--no_pro", action="store_true")
     ap.add_argument("--out", default="results")
     ap.add_argument("--tag", default=None)
@@ -165,10 +201,16 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"device: {'cuda' if torch.cuda.is_available() else 'cpu'} | output: {out_dir}")
 
-    rows = []
+    rows = load_previous(out_dir) if args.resume else []
+    done = {r["category"] for r in rows}
+    if done:
+        print(f"resuming: {len(done)} categories already done ({', '.join(sorted(done))})")
     for cat in args.categories:
+        if cat in done:
+            continue
         print(f"\n=== {cat} ===")
         r = run_category(args, cat, out_dir)
+        free_memory()
         rows.append(r)
         print(f"image AUROC {r['image_auroc']:.4f} | pixel AUROC {r['pixel_auroc']:.4f} | "
               f"AU-PRO {r.get('au_pro', float('nan')):.4f} | F1 {r['best_f1']:.3f} | "
