@@ -45,7 +45,8 @@ def build_model(args):
 
 def run_category(args, category, out_dir):
     normalize = args.method == "patchcore"  # AE reconstructs raw [0,1] pixels
-    kw = dict(resize=args.resize, crop=args.crop, normalize=normalize)
+    multiple = 14 if args.backbone.startswith("dinov2") else 8
+    kw = dict(resize=args.resize, crop=args.crop, normalize=normalize, multiple=multiple)
     ds_cls = DATASETS[args.dataset][0]
     train_ds = ds_cls(args.data_root, category, "train", **kw)
     test_ds = ds_cls(args.data_root, category, "test", **kw)
@@ -60,10 +61,11 @@ def run_category(args, category, out_dir):
     model = build_model(args)
 
     t0 = time.perf_counter()
-    fit_info = model.fit(train_dl)
+    fit_info = (model.fit(train_dl, max_patches_per_image=args.max_patches, augment=args.augment)
+                if args.method == "patchcore" else model.fit(train_dl))
     fit_s = time.perf_counter() - t0
 
-    labels, scores, masks, maps, images, defects = [], [], [], [], [], []
+    labels, scores, masks, maps, images, defects, paths = [], [], [], [], [], [], []
     infer_s = 0.0
     for batch in test_dl:
         if torch.cuda.is_available():
@@ -76,6 +78,7 @@ def run_category(args, category, out_dir):
 
         labels += batch["label"].tolist()
         defects += batch["defect"]
+        paths += batch["path"]
         scores.append(s.numpy())
         maps.append(m.numpy())
         masks.append(batch["mask"][:, 0].numpy().astype(bool))
@@ -83,6 +86,25 @@ def run_category(args, category, out_dir):
 
     scores, maps, masks = np.concatenate(scores), np.concatenate(maps), np.concatenate(masks)
     images = torch.cat(images)
+
+    if args.calibrate:
+        # Per-position calibration on held-out GOOD images (MVTec AD 2 'validation' split).
+        # Some positions are always "unusual" (e.g. fixed specular reflections on a can);
+        # z-scoring each pixel against its normal range cancels them so real defects stand out.
+        val_ds = ds_cls(args.data_root, category, "validation", **kw)
+        val_dl = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.workers)
+        val_maps = np.concatenate([model.predict(b["image"])[1].numpy() for b in val_dl])
+        if val_maps.shape[1:] != maps.shape[1:]:
+            raise RuntimeError(f"validation map size {val_maps.shape[1:]} != test {maps.shape[1:]}")
+        mu = val_maps.mean(0, keepdims=True)
+        sd = val_maps.std(0, keepdims=True)
+        sd = np.maximum(sd, 0.1 * sd.mean())          # floor: avoid dividing by ~0
+        from sklearn.metrics import roc_auc_score as _auc
+        auroc_raw = float(_auc(labels, scores))
+        maps = (maps - mu) / sd
+        scores = maps.reshape(len(maps), -1).max(1)
+        print(f"  calibrated on {len(val_ds)} good validation images "
+              f"(image AUROC before calibration: {auroc_raw:.4f})")
 
     res = evaluate(labels, scores, masks, maps, with_pro=not args.no_pro)
     res.update(category=category, method=args.method, n_train=len(train_ds), n_test=len(test_ds),
@@ -97,6 +119,23 @@ def run_category(args, category, out_dir):
         sel = (defects_np == "good") | (defects_np == d)
         per_defect[d] = round(float(roc_auc_score(labels_np[sel], scores[sel])), 4)
     res["per_defect_image_auroc"] = per_defect
+
+    # MVTec AD 2 file names encode the capture condition, e.g. 000_regular.png,
+    # 000_overexposed.png, 000_shift_1.png. Break results down by condition to see
+    # whether lighting / position changes (rather than the defects) drive errors.
+    import re
+    conds = np.array([(re.match(r"^\d+_(.+)$", Path(p).stem) or [None, "all"])[1] for p in paths])
+    per_cond = {}
+    for c in sorted(set(conds)):
+        sel = conds == c
+        n_good, n_bad = int((labels_np[sel] == 0).sum()), int((labels_np[sel] == 1).sum())
+        entry = {"n_good": n_good, "n_bad": n_bad,
+                 "mean_score_good": round(float(scores[sel & (labels_np == 0)].mean()), 4) if n_good else None,
+                 "mean_score_bad": round(float(scores[sel & (labels_np == 1)].mean()), 4) if n_bad else None}
+        if n_good and n_bad:
+            entry["image_auroc"] = round(float(roc_auc_score(labels_np[sel], scores[sel])), 4)
+        per_cond[c] = entry
+    res["per_condition"] = per_cond
 
     if args.num_vis:
         to_rgb = denormalize if normalize else (lambda x: x)
@@ -139,7 +178,16 @@ def main():
     ap.add_argument("--epochs", type=int, default=100, help="autoencoder only")
     ap.add_argument("--n_train", type=int, default=0, help="limit #train images (few-shot study)")
     ap.add_argument("--resize", type=int, default=None, help="default: 256 (AD) / 448 (AD2)")
-    ap.add_argument("--crop", type=int, default=None, help="0 = no crop. default: 224 (AD) / 0 (AD2)")
+    ap.add_argument("--crop", type=int, default=None,
+                    help="0 = squash to square, -1 = keep aspect ratio. default: 224 (AD) / 0 (AD2)")
+    ap.add_argument("--keep_aspect", action="store_true",
+                    help="keep the aspect ratio (short side = --resize); same as --crop -1")
+    ap.add_argument("--calibrate", action="store_true",
+                    help="z-score anomaly maps per pixel using good 'validation' images (MVTec AD 2)")
+    ap.add_argument("--augment", type=int, default=0,
+                    help="PatchCore: add N shifted / re-lit copies of each training image to the memory bank")
+    ap.add_argument("--max_patches", type=int, default=0,
+                    help="PatchCore: random patches kept per training image before coreset (0 = all)")
     ap.add_argument("--batch_size", type=int, default=8)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--num_vis", type=int, default=6)
@@ -153,12 +201,15 @@ def main():
     args.categories = args.categories or cats
     args.resize = args.resize if args.resize is not None else def_resize
     args.crop = args.crop if args.crop is not None else def_crop
+    if args.keep_aspect:
+        args.crop = -1
 
     tag = args.tag or (args.method + (f"_n{args.n_train}" if args.n_train else ""))
     out_dir = Path(args.out) / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"device: {'cuda' if torch.cuda.is_available() else 'cpu'} | output: {out_dir} | "
-          f"dataset: {args.dataset} | input: resize {args.resize}, crop {args.crop or 'none'}")
+          f"dataset: {args.dataset} | input: resize {args.resize}, "
+          f"{'keep aspect' if args.crop == -1 else 'crop ' + str(args.crop or 'none (square)')}")
 
     rows = []
     for cat in args.categories:
@@ -170,6 +221,13 @@ def main():
               f"{r['ms_per_image']} ms/img")
         with open(out_dir / "per_defect.json", "w") as f:
             json.dump({x["category"]: x["per_defect_image_auroc"] for x in rows}, f, indent=2)
+        with open(out_dir / "per_condition.json", "w") as f:
+            json.dump({x["category"]: x["per_condition"] for x in rows}, f, indent=2)
+        if args.dataset == "mvtec_ad2":
+            print("  per condition (image AUROC | mean score good / bad):")
+            for c, e in r["per_condition"].items():
+                print(f"    {c:<14} {e.get('image_auroc', float('nan')):.3f} | "
+                      f"{e['mean_score_good']} / {e['mean_score_bad']}  (n={e['n_good']}+{e['n_bad']})")
         mean = write_csv(rows, out_dir)  # saved after every category, so nothing is lost if stopped
 
     print(f"\nMEAN over {len(rows)} categories: image AUROC {mean['image_auroc']:.4f} | "

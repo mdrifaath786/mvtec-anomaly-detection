@@ -30,6 +30,31 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 from metrics import evaluate  # noqa: E402
 
+def _patch_anomalib_mask_validator():
+    """Root-cause workaround for Anomalib's MVTec AD 2 loader: images without a mask get
+    mask_path = NaN (a float), which Anomalib's path validator rejects. Treat NaN as 'no
+    mask'. This runs at import time, so it also applies inside DataLoader worker processes
+    (on Windows they re-import this script)."""
+    import math
+    try:
+        import anomalib.data.validators.torch.image as _img
+    except Exception:
+        return
+    original = _img.validate_path
+    if getattr(original, "_nan_safe", False):
+        return
+
+    def nan_safe_validate_path(path, *args, **kwargs):
+        if isinstance(path, float) and math.isnan(path):
+            return None
+        return original(path, *args, **kwargs)
+
+    nan_safe_validate_path._nan_safe = True
+    _img.validate_path = nan_safe_validate_path
+
+
+_patch_anomalib_mask_validator()
+
 AD_CATS = ["bottle", "cable", "capsule", "carpet", "grid", "hazelnut", "leather", "metal_nut",
            "pill", "screw", "tile", "toothbrush", "transistor", "wood", "zipper"]
 AD2_CATS = ["can", "fabric", "fruit_jelly", "rice", "sheet_metal", "vial", "wallplugs", "walnuts"]
@@ -51,12 +76,35 @@ def build_model(name, category):
     raise ValueError(name)
 
 
+def _fix_missing_mask_paths(datamodule):
+    """Work around an Anomalib MVTec AD 2 bug: good images get mask_path = NaN (a float),
+    which Anomalib's own validator then rejects ("Path must be None, a string, or Path
+    object, got <class 'float'>"). Replace non-string mask paths with "" after every setup."""
+    original_setup = datamodule.setup
+
+    def setup(stage=None):
+        original_setup(stage)
+        for ds in list(vars(datamodule).values()):
+            samples = getattr(ds, "samples", None)
+            if samples is None or "mask_path" not in getattr(samples, "columns", []):
+                continue
+            fixed = samples.copy()
+            fixed["mask_path"] = fixed["mask_path"].apply(lambda v: v if isinstance(v, str) else "")
+            try:
+                ds.samples = fixed
+            except AttributeError:
+                ds._samples = fixed
+
+    datamodule.setup = setup
+    return datamodule
+
+
 def build_datamodule(args, category):
     from anomalib.data import MVTecAD, MVTecAD2
     kw = dict(root=args.data_root, category=category, train_batch_size=args.train_batch_size,
               eval_batch_size=args.eval_batch_size, num_workers=args.workers)
     if args.dataset == "mvtec_ad2":
-        return MVTecAD2(test_type="public", **kw)
+        return _fix_missing_mask_paths(MVTecAD2(test_type="public", **kw))
     return MVTecAD(**kw)
 
 

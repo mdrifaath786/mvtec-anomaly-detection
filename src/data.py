@@ -31,17 +31,36 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
-def _geometry(resize, crop, interpolation=T.InterpolationMode.BILINEAR):
-    """crop > 0: resize short side then centre-crop (MVTec AD default).
-    crop == 0: resize straight to a resize x resize square, keeping the whole image
-    (needed for MVTec AD 2, where a centre crop would cut off defects near the edges)."""
+class ResizeKeepAspect:
+    """Resize the short side to `short`, keep the aspect ratio, and round both sides to a
+    multiple of `multiple` (8 for CNNs, 14 for DINOv2 patches). Used for MVTec AD 2, whose
+    images are wide (e.g. 2232x1024): squashing them into a square shrinks small defects."""
+
+    def __init__(self, short, multiple=8, interpolation=T.InterpolationMode.BILINEAR):
+        self.short, self.multiple, self.interpolation = short, multiple, interpolation
+
+    def __call__(self, img):
+        w, h = img.size
+        scale = self.short / min(w, h)
+        m = self.multiple
+        new_h = max(m, int(round(h * scale / m)) * m)
+        new_w = max(m, int(round(w * scale / m)) * m)
+        return T.functional.resize(img, [new_h, new_w], interpolation=self.interpolation)
+
+
+def _geometry(resize, crop, interpolation=T.InterpolationMode.BILINEAR, multiple=8):
+    """crop > 0 : resize short side then centre-crop (MVTec AD default).
+    crop == 0 : squash to a resize x resize square, keeping the whole image.
+    crop == -1: keep the aspect ratio; short side = resize (MVTec AD 2)."""
+    if crop == -1:
+        return [ResizeKeepAspect(resize, multiple, interpolation)]
     if crop:
         return [T.Resize(resize, interpolation=interpolation), T.CenterCrop(crop)]
     return [T.Resize((resize, resize), interpolation=interpolation)]
 
 
-def image_transform(resize=256, crop=224, normalize=True):
-    steps = _geometry(resize, crop) + [T.ToTensor()]
+def image_transform(resize=256, crop=224, normalize=True, multiple=8):
+    steps = _geometry(resize, crop, multiple=multiple) + [T.ToTensor()]
     if normalize:
         steps.append(T.Normalize(IMAGENET_MEAN, IMAGENET_STD))
     return T.Compose(steps)
@@ -55,14 +74,15 @@ def denormalize(x):
 
 
 class MVTecDataset(Dataset):
-    def __init__(self, root, category, split="train", resize=256, crop=224, normalize=True):
+    def __init__(self, root, category, split="train", resize=256, crop=224, normalize=True, multiple=8):
         self.cat_dir = Path(root) / category
         split_dir = self.cat_dir / split
         if not split_dir.is_dir():
             raise FileNotFoundError(f"Not found: {split_dir} (check --data_root)")
 
-        self.img_tf = image_transform(resize, crop, normalize)
-        self.mask_tf = T.Compose(_geometry(resize, crop, T.InterpolationMode.NEAREST) + [T.ToTensor()])
+        self.img_tf = image_transform(resize, crop, normalize, multiple)
+        self.mask_tf = T.Compose(_geometry(resize, crop, T.InterpolationMode.NEAREST, multiple)
+                                 + [T.ToTensor()])
 
         # each sample: (image_path, label, mask_path_or_None, defect_type)
         self.samples = []
@@ -104,8 +124,8 @@ class MVTecAD2Dataset(MVTecDataset):
 
     SPLITS = {"train": "train", "test": "test_public"}
 
-    def __init__(self, root, category, split="train", resize=384, crop=0, normalize=True):
-        super().__init__(root, category, self.SPLITS.get(split, split), resize, crop, normalize)
+    def __init__(self, root, category, split="train", resize=384, crop=0, normalize=True, multiple=8):
+        super().__init__(root, category, self.SPLITS.get(split, split), resize, crop, normalize, multiple)
         # 'ground_truth' sits inside test_public and is not an image class
         self.samples = [s for s in self.samples if s[3] != "ground_truth"]
         missing = [s[0].name for s in self.samples if s[2] is not None and not s[2].exists()]

@@ -142,12 +142,46 @@ class PatchCore:
         return emb, (h, w)
 
     # --------------------------------------------------------------- training
+    @staticmethod
+    def _augment(images, g, max_shift=0.08, brightness=(0.6, 1.4), contrast=(0.8, 1.2)):
+        """Random translation + brightness/contrast change of ImageNet-normalised images.
+        Shifts use reflection padding so no black borders appear."""
+        mean = torch.tensor([0.485, 0.456, 0.406], device=images.device).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], device=images.device).view(1, 3, 1, 1)
+        x = images * std + mean
+        B, _, H, W = x.shape
+        out = []
+        for i in range(B):
+            r = torch.rand(4, generator=g)
+            dy = int((r[0] * 2 - 1) * max_shift * H)
+            dx = int((r[1] * 2 - 1) * max_shift * W)
+            xi = F.pad(x[i:i + 1], (abs(dx), abs(dx), abs(dy), abs(dy)), mode="reflect")
+            xi = xi[..., abs(dy) - dy: abs(dy) - dy + H, abs(dx) - dx: abs(dx) - dx + W]
+            b = brightness[0] + r[2] * (brightness[1] - brightness[0])
+            c = contrast[0] + r[3] * (contrast[1] - contrast[0])
+            m = xi.mean()
+            xi = ((xi - m) * c + m) * b
+            out.append(xi.clamp(0, 1))
+        return (torch.cat(out) - mean) / std
+
     @torch.no_grad()
-    def fit(self, loader):
+    def fit(self, loader, max_patches_per_image=0, seed=0, augment=0):
+        """max_patches_per_image > 0 keeps a random sample of each image's patches before
+        the coreset step, so large inputs (e.g. MVTec AD 2 at full aspect ratio) fit in RAM.
+        augment = N also adds N randomly shifted / re-lit copies of every training image, so
+        position and exposure changes are already 'normal' to the memory bank."""
+        g = torch.Generator().manual_seed(seed)
         bank = []
         for batch in tqdm(loader, desc="extracting train features", leave=False):
-            emb, _ = self.embed(batch["image"])
-            bank.append(emb.reshape(-1, emb.shape[-1]).half().cpu())  # fp16 halves RAM use
+            variants = [batch["image"].to(self.device)]
+            variants += [self._augment(variants[0], g) for _ in range(augment)]
+            emb = torch.cat([self.embed(v)[0] for v in variants])
+            emb = emb.half().cpu()  # fp16 halves RAM use
+            if max_patches_per_image and emb.shape[1] > max_patches_per_image:
+                idx = torch.stack([torch.randperm(emb.shape[1], generator=g)[:max_patches_per_image]
+                                   for _ in range(emb.shape[0])])
+                emb = torch.gather(emb, 1, idx.unsqueeze(-1).expand(-1, -1, emb.shape[-1]))
+            bank.append(emb.reshape(-1, emb.shape[-1]))
         bank = torch.cat(bank)
 
         idx = greedy_coreset(bank, self.config["coreset_ratio"], device=self.device)
