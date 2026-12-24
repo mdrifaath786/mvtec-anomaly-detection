@@ -4,7 +4,7 @@ Detecting and localising manufacturing defects **using only images of good produ
 
 > **Status:** Phase 1 done (PatchCore from scratch vs autoencoder). Phase 2 done: 8 configurations
 > across 5 method families on MVTec AD, plus a diagnostic study on the harder MVTec AD 2.
-> Next: semiconductor wafer maps (WM-811K) → deployment.
+> Phase 3 done: semiconductor wafer-map defect classification (WM-811K). Next: deployment.
 
 <!-- After running, replace this with your best image from results/patchcore/examples/ -->
 <!-- ![example](docs/example.png) -->
@@ -96,6 +96,43 @@ A per-condition breakdown (`per_condition.json`) and the heatmaps showed why `ca
 
 _Caveats: test_public only; `sheet_metal` has just 4 good test images per condition, so its AUROC is noisy; single seed; Dinomaly trained 1k steps with Anomalib's default preprocessing._
 
+## Phase 3: semiconductor wafer-map defect patterns (WM-811K)
+
+WM-811K (available on Kaggle as "WM-811K wafer map") contains 811,457 real wafer maps from production. Each map is a grid of dies marked *no die / good / defective*; 172,950 are labelled with one of 9 failure patterns. This is a supervised problem with two industrial difficulties: **extreme class imbalance** and **shift between production lots**.
+
+| Class | Train | Test | Share |
+|---|---|---|---|
+| none | 36,730 | 110,701 | 85.2% |
+| Edge-Ring | 8,554 | 1,126 | 5.6% |
+| Edge-Loc | 2,417 | 2,772 | 3.0% |
+| Center | 3,462 | 832 | 2.5% |
+| Loc | 1,620 | 1,973 | 2.1% |
+| Scratch | 500 | 693 | 0.7% |
+| Random | 609 | 257 | 0.5% |
+| Donut | 409 | 146 | 0.3% |
+| Near-full | **54** | 95 | 0.09% |
+
+Setup: maps resized to 64×64 (nearest neighbour), input = [wafer mask, defect mask]; the official train/test split (lot-disjoint: 5,809 vs 4,953 lots, **0 shared**); model selection on held-out training **lots**; main metric **macro-F1** (every class counts equally; always predicting "none" would score 85% accuracy).
+
+| Model / imbalance strategy | Lot-val macro-F1 | **Test macro-F1** | Scratch F1 | Near-full F1 |
+|---|---|---|---|---|
+| CNN, cross-entropy | 91.6% | 56.8% | 0.18 | 0.94 |
+| CNN, focal loss | 91.8% | 57.3% | 0.31 | 0.92 |
+| CNN, class-weighted loss | 90.9% | 68.5% | 0.50 | 0.90 |
+| CNN, weighted loss + rotation/flip augmentation | 91.9% | 69.8% | 0.55 | 0.89 |
+| **CNN, balanced sampling + augmentation (3 seeds)** | 92–96% | **73.8% ± 0.3** | **0.61** | **0.93** |
+| ResNet-18, balanced sampling + augmentation | 93.0% | 71.2% | 0.64 | 0.90 |
+
+Best model (1.2M-parameter CNN): **96.5% accuracy, 98.6% of good wafers correctly left alone, defect detection precision/recall 0.79/0.78**; per-class F1 from 0.59 (Center) to 0.93 (Near-full, with only 54 training examples).
+
+**Key findings**
+- **Balanced sampling + augmentation is the single biggest lever: +17 points macro-F1** over plain cross-entropy (56.8% → 73.8%), and it is also far more stable (±0.3 across seeds vs ~6 points between identical cross-entropy runs). Scratch F1 more than tripled.
+- **Validation lies about deployment.** A random validation split scored 96.8% (wafers from the same lot leak into validation); even lot-held-out validation scores 91–93% for *every* method, while test scores range from 57% to 74%. Held-out training lots do not reproduce the shift to new production, so validation alone could not have identified the best method.
+- **More capacity does not help under lot shift:** ResNet-18 (11M parameters) scored below the 1.2M-parameter CNN.
+- **Prior-shift correction was tested and rejected.** Train is 68% "none", test 93%. EM prior estimation (Saerens et al., 2002) recovers the test prior well from unlabelled predictions (≈95% vs 93% true), but re-weighting toward it *lowered* macro-F1 for every model (it optimises accuracy, not per-class balance) and failed outright on the poorly calibrated focal-loss model (estimated 48% "none").
+
+_Caveats: 64×64 resizing loses detail on the largest maps (up to 212×204); single seed except for the best configuration; WM-811K labels are known to contain some noise._
+
 ## How it works
 
 **PatchCore** ([Roth et al., CVPR 2022](https://arxiv.org/abs/2106.08265)), see `src/patchcore.py`:
@@ -115,6 +152,8 @@ _Caveats: test_public only; `sheet_metal` has just 4 good test images per condit
 run.py              train + evaluate (own methods), writes results/<tag>/results.csv
 run_anomalib.py     EfficientAD / Dinomaly / WinCLIP via Anomalib, scored with src/metrics.py
 compare.py          one comparison table from every results.csv
+prepare_wm811k.py   WM-811K pickle -> compact 64x64 .npz (with lot names)
+train_wafer.py      wafer-map classifier: imbalance strategies, lot validation, EM prior check
 app.py              Gradio demo (upload image -> verdict + heatmap)
 colab_phase1.ipynb  run everything on a free Colab GPU
 src/
@@ -162,6 +201,15 @@ python run_anomalib.py --model efficient_ad --data_root data/mvtec_ad        # 1
 python run_anomalib.py --model dinomaly     --data_root data/mvtec_ad        # 5k steps/category
 ```
 Training budgets are shorter than in the papers (EfficientAD: 70k steps) to fit a laptop GPU; this is reported alongside the results.
+
+**Phase 3, wafer maps** (same environment as Phase 1). Download `LSWMD.pkl` from Kaggle into `data/wm811k/`:
+```bash
+python prepare_wm811k.py --pkl data/wm811k/LSWMD.pkl --out data/wm811k/wm811k_64.npz
+python train_wafer.py --tag ce
+python train_wafer.py --sampler balanced --augment --tag balanced_aug      # best setup
+python train_wafer.py --model resnet18 --sampler balanced --augment --batch_size 128 --tag resnet
+```
+Outputs per run in `results/wafer/<tag>/` (metrics.json, confusion.png, confusion_em.png, model.pt) plus one row in `results/wafer/summary.csv`.
 
 **Useful flags:** `--categories screw pill`, `--coreset_ratio 0.01`, `--n_train 10` (few-shot), `--backbone resnet18`, `--no_pro`, `--num_vis 0`.
 
