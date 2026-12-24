@@ -1,13 +1,28 @@
-# Industrial Defect Detection with Unsupervised Learning
+# Industrial Defect Detection: from product surfaces to semiconductor wafers
 
-Detecting and localising manufacturing defects **using only images of good products**, the usual situation on a real production line, where defects are rare and you can't know in advance what they'll look like.
+Finding manufacturing defects when defective examples are rare: **unsupervised anomaly detection** on product images (MVTec AD, MVTec AD 2) and **imbalanced defect-pattern classification** on 173K real semiconductor wafer maps (WM-811K). Built and benchmarked on a single 8 GB laptop GPU.
 
-> **Status:** Phase 1 done (PatchCore from scratch vs autoencoder). Phase 2 done: 8 configurations
-> across 5 method families on MVTec AD, plus a diagnostic study on the harder MVTec AD 2.
-> Phase 3 done: semiconductor wafer-map defect classification (WM-811K). Next: deployment.
+![PatchCore heatmap](docs/img/heatmap_example.png)
 
-<!-- After running, replace this with your best image from results/patchcore/examples/ -->
-<!-- ![example](docs/example.png) -->
+## Highlights
+
+- **PatchCore implemented from scratch** (memory bank, greedy coreset, nearest-neighbour scoring): **99.1% image AUROC / 94.1% AU-PRO** on MVTec AD, trained on defect-free images only.
+- **Benchmarked 7 methods across 5 families**, incl. 2024–25 methods Dinomaly and EfficientAD and zero-shot WinCLIP, all scored with one evaluation pipeline. Ablations showed **input resolution, not the foundation-model backbone, drove most of the localisation gain**.
+- **On the harder MVTec AD 2 the ranking flips:** aspect-ratio-preserving PatchCore beat Dinomaly (76.5% vs 71.4% image AUROC). Controlled experiments traced a total failure on reflective cans to **specular highlights and lighting/position shift**.
+- **Wafer maps (WM-811K, 680:1 class imbalance in training):** balanced sampling + symmetry augmentation reached **73.8% ± 0.3 macro-F1** on 118,595 wafers from unseen production lots (**+17 points** over cross-entropy). Showed that **validation overstates deployment**: a random split scored 96.8% because wafers from the same lot leak across it, and even lot-held-out validation (91–93%) could not rank the methods.
+- **Engineering:** fixed a GPU memory overflow that slowed inference up to 12×, worked around an Anomalib MVTec AD 2 loader bug, resumable long-running benchmarks, and a two-tab Gradio demo.
+
+**Stack:** Python, PyTorch, torchvision, DINOv2, Anomalib, scikit-learn, NumPy, Matplotlib, Gradio
+
+| | |
+|---|---|
+| ![MVTec AD comparison](docs/img/mvtec_ad_comparison.png) | ![Wafer strategies](docs/img/wafer_strategies.png) |
+
+**Demo:** `python app.py` opens a local web app with two tabs: product defect heatmaps and wafer-pattern classification (see *Running it*).
+
+| Product defect tab | Wafer map tab |
+|---|---|
+| ![Product demo](docs/img/demo_product.png) | ![Wafer demo](docs/img/demo_wafer.png) |
 
 ## Phase 1: PatchCore from scratch vs autoencoder (MVTec AD, 15 categories, mean)
 
@@ -64,6 +79,9 @@ _Caveats: single seed per configuration; Anomalib models were trained per catego
 
 ## Phase 2b: MVTec AD 2, a harder benchmark
 
+![MVTec AD 2 comparison](docs/img/mvtec_ad2_comparison.png)
+
+
 [MVTec AD 2](https://www.mvtec.com/company/research/datasets/mvtec-ad-2) (2025) adds very small defects, high-resolution wide images (e.g. 2232×1024) and test images captured under **changed lighting and object position** (`overexposed`, `underexposed`, `shift_1-3`), while training images are all captured under regular conditions. Three categories were evaluated on the `test_public` split (the only one with ground truth), so these are local estimates, not official leaderboard scores.
 
 | MVTec AD 2 | Image AUROC | Pixel AUROC | AU-PRO |
@@ -86,6 +104,9 @@ _Caveats: single seed per configuration; Anomalib models were trained per catego
 | + shift / brightness augmentation of the memory bank | 52.4% | 79.2% | **39.4%** | simple augmentation does not match the real capture variation |
 | + per-pixel calibration on good validation images | 47.6% | 79.2% | 32.4% | validation set covers only regular conditions, so calibration amplifies the shift |
 
+![can failure](docs/img/can_failure.png)
+*A good can flagged as defective: the two red blobs are reflections that appear in every image, good or defective, while the real defects are only a few pixels wide.*
+
 A per-condition breakdown (`per_condition.json`) and the heatmaps showed why `can` fails: every image, good or defective, has the same two high-scoring spots (specular reflections on the curved metal), so the image score is set by the reflection, not by the defects, which are only a few pixels wide. Shifted good cans score ~1.4× higher than regular ones regardless of defects.
 
 **Key findings**
@@ -97,6 +118,9 @@ A per-condition breakdown (`per_condition.json`) and the heatmaps showed why `ca
 _Caveats: test_public only; `sheet_metal` has just 4 good test images per condition, so its AUROC is noisy; single seed; Dinomaly trained 1k steps with Anomalib's default preprocessing._
 
 ## Phase 3: semiconductor wafer-map defect patterns (WM-811K)
+
+![Wafer examples](docs/img/wafer_examples.png)
+
 
 WM-811K (available on Kaggle as "WM-811K wafer map") contains 811,457 real wafer maps from production. Each map is a grid of dies marked *no die / good / defective*; 172,950 are labelled with one of 9 failure patterns. This is a supervised problem with two industrial difficulties: **extreme class imbalance** and **shift between production lots**.
 
@@ -122,6 +146,8 @@ Setup: maps resized to 64×64 (nearest neighbour), input = [wafer mask, defect m
 | CNN, weighted loss + rotation/flip augmentation | 91.9% | 69.8% | 0.55 | 0.89 |
 | **CNN, balanced sampling + augmentation (3 seeds)** | 92–96% | **73.8% ± 0.3** | **0.61** | **0.93** |
 | ResNet-18, balanced sampling + augmentation | 93.0% | 71.2% | 0.64 | 0.90 |
+
+![Wafer confusion matrix](docs/img/wafer_confusion.png)
 
 Best model (1.2M-parameter CNN): **96.5% accuracy, 98.6% of good wafers correctly left alone, defect detection precision/recall 0.79/0.78**; per-class F1 from 0.59 (Center) to 0.93 (Near-full, with only 54 training examples).
 
@@ -152,6 +178,7 @@ _Caveats: 64×64 resizing loses detail on the largest maps (up to 212×204); sin
 run.py              train + evaluate (own methods), writes results/<tag>/results.csv
 run_anomalib.py     EfficientAD / Dinomaly / WinCLIP via Anomalib, scored with src/metrics.py
 compare.py          one comparison table from every results.csv
+make_figures.py     builds the README figures in docs/img/ from your results
 prepare_wm811k.py   WM-811K pickle -> compact 64x64 .npz (with lot names)
 train_wafer.py      wafer-map classifier: imbalance strategies, lot validation, EM prior check
 app.py              Gradio demo (upload image -> verdict + heatmap)
@@ -177,7 +204,7 @@ pip install -r requirements.txt                       # install the CUDA build o
 python run.py --method patchcore --data_root data/mvtec_ad --categories bottle   # smoke test
 python run.py --method patchcore --data_root data/mvtec_ad --save_model
 python run.py --method autoencoder --data_root data/mvtec_ad
-python app.py --models results/patchcore/models
+python app.py                 # two-tab demo: product defects + wafer maps
 ```
 PatchCore runs on CPU too, but coreset selection is slow there. Use `--coreset_ratio 0.01` to speed it up.
 
